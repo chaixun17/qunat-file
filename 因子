@@ -1,0 +1,255 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+因子生成模板。
+使用方法：在本文件中编写你的因子函数，然后运行脚本即可生成 .npy 因子文件。
+生成后通过 alpha_eval.py --factor <因子名> 进行回测。
+"""
+
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from alpha_eval import Alpha_eval
+
+warnings.filterwarnings("ignore")
+
+# ── 路径配置 ──────────────────────────────────────────────
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+stock_path = BASE_DIR / "stock"
+factor_path = BASE_DIR / "factor"
+factor_path.mkdir(parents=True, exist_ok=True)
+
+# ── 数据加载 ──────────────────────────────────────────────
+stocks = pd.read_csv(stock_path / "norm.csv")
+print(f"数据日期范围：{stocks['date'].min()} ~ {stocks['date'].max()}")
+print(f"股票数量：{stocks['code'].nunique()}")
+print(f"数据列：{list(stocks.columns)}")
+
+# ── 收益标签生成（未来收益） ──────────────────────────────
+
+
+def get_label(stocks):
+    """生成未来 N 日对数收益率作为标签."""
+    tmp = stocks.copy()
+    df = stocks[["code", "date"]].copy()
+    for period in [1, 5, 20, 60]:
+        df[f"ret_{period}"] = (
+            tmp.groupby("code")["close"]
+            .apply(lambda x: np.log(x).diff(period).shift(-period))
+            .reset_index()["close"]
+        )
+    return df
+
+
+label = get_label(stocks)
+label.to_csv(stock_path / "label.csv", index=False)
+print(f"标签已保存: {stock_path / 'label.csv'}")
+
+# ── 辅助函数 ──────────────────────────────────────────────
+
+
+def save_factor(name, series):
+    """将因子序列保存为 .npy 文件."""
+    np.save(factor_path / f"{name}.npy", series.values)
+    print(f"因子已保存: {factor_path / f'{name}.npy'}  ({len(series)} 条)")
+
+
+# ══════════════════════════════════════════════════════════
+#                    因子定义区域
+# ══════════════════════════════════════════════════════════
+#
+# 每个因子函数：
+#   输入：stocks (pd.DataFrame) —— 列包括 code, date, open, high, low, close, volume 等
+#   输出：pd.DataFrame —— 包含 code, date, 以及你的因子列
+#
+# 编写完成后，在 main 中调用 save_factor(name, df["your_factor_col"])
+# ══════════════════════════════════════════════════════════
+
+
+# ── 示例：经典动量因子 ────────────────────────────────────
+
+def factor_momentum(stocks, periods=(5, 20, 60)):
+    """
+    经典动量因子：过去 N 日对数收益率。
+    mom_N = log(close_t) - log(close_{t-N})
+    """
+    tmp = stocks.copy()
+    df = stocks[["code", "date"]].copy()
+    for p in periods:
+        df[f"mom_{p}"] = (
+            tmp.groupby("code")["close"]
+            .apply(lambda x: np.log(x).diff(p))
+            .reset_index()["close"]
+        )
+    return df
+
+
+# ── TODO: 在此添加你的自定义因子 ──────────────────────────
+
+def factor_your_alpha(stocks):
+    """
+    TODO: 替换为你的因子逻辑。
+
+    参数:
+        stocks: pd.DataFrame，包含 code, date, open, high, low, close, volume,
+                amount, freemarketshare, marketshare, label
+
+    返回:
+        pd.DataFrame，至少包含 code, date 列，以及你的因子值列。
+
+    示例（均线偏离因子）:
+        df = stocks[["code", "date"]].copy()
+        df["ma_bias_20"] = (
+            stocks.groupby("code")["close"]
+            .apply(lambda x: x / x.rolling(20).mean() - 1)
+            .reset_index()["close"]
+        )
+        return df
+    """
+    df = stocks[["code", "date"]].copy()
+
+    # TODO: 在这里编写你的因子逻辑
+    # ...
+
+    return df
+
+def factor_pv_alpha(stocks):
+    """
+    量价动量因子
+    pv_alpha = 20日动量 × 成交量放大倍数
+    """
+
+    df = stocks[["code", "date"]].copy()
+
+    mom20 = (
+        stocks.groupby("code")["close"]
+        .apply(lambda x: np.log(x).diff(20))
+        .reset_index()["close"]
+    )
+
+    vol_ratio = (
+        stocks.groupby("code")["volume"]
+        .apply(lambda x: x / x.rolling(20).mean())
+        .reset_index()["volume"]
+    )
+
+    df["pv_alpha"] = mom20 * vol_ratio
+
+    return df
+# ══════════════════════════════════════════════════════════
+def factor_bias_20(stocks):
+
+    df = stocks[["code", "date"]].copy()
+
+    df["bias_20"] = (
+        stocks.groupby("code")["close"]
+        .apply(
+            lambda x:
+            x / x.rolling(20).mean() - 1
+        )
+        .reset_index()["close"]
+    )
+
+    return df
+
+def factor_close_pos(stocks):
+
+    df = stocks[["code", "date"]].copy()
+
+    df["close_pos"] = (
+        (stocks["close"] - stocks["low"])
+        /
+        (stocks["high"] - stocks["low"] + 1e-8)
+    )
+
+    return df
+
+
+def factor_vol_20(stocks):
+
+    df = stocks[["code", "date"]].copy()
+
+    ret1 = (
+        stocks.groupby("code")["close"]
+        .apply(lambda x: np.log(x).diff())
+        .reset_index()["close"]
+    )
+
+    df["vol_20"] = (
+        ret1.groupby(stocks["code"])
+        .rolling(20)
+        .std()
+        .reset_index(level=0, drop=True)
+    )
+
+    return df
+
+
+def factor_turnover(stocks):
+
+    df = stocks[["code", "date"]].copy()
+
+    df["turnover"] = (
+        stocks["volume"]
+        /
+        (stocks["freemarketshare"] + 1e-8)
+    )
+
+    return df
+
+def main():
+    # ── 1. 经典动量因子 ──────────────────────────────────
+    mom = factor_momentum(stocks)
+    for p in (5, 20, 60):
+        save_factor(f"mom_{p}", mom[f"mom_{p}"])
+
+    pv = factor_pv_alpha(stocks)
+    save_factor("pv_alpha", pv["pv_alpha"])
+
+    bias = factor_bias_20(stocks)
+    save_factor("bias_20", bias["bias_20"])
+
+    cp = factor_close_pos(stocks)
+    save_factor("close_pos", cp["close_pos"])
+
+    vol = factor_vol_20(stocks)
+    save_factor("vol_20", vol["vol_20"])
+
+    turn = factor_turnover(stocks)
+    save_factor("turnover", turn["turnover"])
+
+    # ── 2. 你的自定义因子 ─────────────────────────────────
+    # 取消下行注释并替换为你的因子：
+    # your_factor = factor_your_alpha(stocks)
+    # save_factor("your_factor_name", your_factor["your_factor_col"])
+
+    print("\n因子生成完毕，开始自动回测：")
+
+    factor_names = [
+        "mom_5",
+        "mom_20",
+        "mom_60",
+        "pv_alpha",
+        "bias_20",
+        "close_pos",
+        "vol_20",
+        "turnover",
+    ]
+
+    for factor_name in factor_names:
+        print(f"\n开始回测: {factor_name}")
+        analyzer = Alpha_eval(
+            factor=factor_name,
+            reverse=False,
+            universe=None
+        )
+        analyzer.test()
+
+    print("\n全部回测完成。")
+
+
+if __name__ == "__main__":
+    main()
