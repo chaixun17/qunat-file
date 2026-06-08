@@ -1,0 +1,244 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+Alpha 因子教学用例 —— 答案版本
+================================
+三个自定义 Alpha 因子的完整实现与回测。
+
+运行方法（从 experiment 目录）:
+    cd C:/Users/32854/Desktop/frame/alpha_demo-main/experiment
+    python factor_answer.py
+
+因子公式:
+  α_MOM   = SMA(Close_t - Close_{t-5},  5, 1)
+  α_DIV   = -Corr_6( Rank(Δ ln Vol),  Rank((Close-Open)/Open) )
+  α_CROWD = -Rank(Std_10(High)) · Corr_10(High, Vol)
+
+其中 SMA(X, n, m) = m/n * X_t + (n-m)/n * SMA(X_{t-1})
+    （EWMA, α = m/n = 0.2）
+"""
+
+import sys
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+# ── 路径 ──
+BASE = Path(__file__).resolve().parent.parent
+STOCK = BASE / "stock"
+FACTOR = BASE / "factor"
+EVAL = BASE / "eval"
+FACTOR.mkdir(parents=True, exist_ok=True)
+
+sys.path.insert(0, str(BASE / "production"))
+from alpha_eval import Alpha_eval  # noqa: E402
+
+
+def save_factor(name, series):
+    np.save(FACTOR / f"{name}.npy", series.values)
+    print(f"  [OK] {name} -> {FACTOR / f'{name}.npy'}  ({len(series):,} rows)")
+
+
+# ══════════════════════════════════════════════════════════════
+#  数据加载
+# ══════════════════════════════════════════════════════════════
+
+print("=" * 60)
+print("加载数据")
+print("=" * 60)
+
+stocks = pd.read_csv(STOCK / "norm.csv")
+print(f"  日期范围: {stocks['date'].min()} ~ {stocks['date'].max()}")
+print(f"  股票数量: {stocks['code'].nunique()}")
+print(f"  数据行数: {len(stocks):,}")
+
+
+# ══════════════════════════════════════════════════════════════
+#  α_MOM: 平滑动量因子
+# ══════════════════════════════════════════════════════════════
+#
+# SMA(X, n, m) = (m/n) * X_t + ((n-m)/n) * SMA(X_{t-1})
+# 当 n=5, m=1: α = 1/5 = 0.2，即 EWMA(α=0.2, adjust=False)
+#
+# 输入 X = close_t - close_{t-5} （原始价差）
+
+
+def factor_mom_smooth(stocks):
+    """α_MOM: SMA(close_t - close_{t-5}, 5, 1)"""
+    df = stocks[["code", "date"]].copy()
+
+    # 步骤①: 原始动量 X = close_t - close_{t-5}
+    df["raw_mom"] = stocks.groupby("code")["close"].diff(5)
+
+    # 步骤②: SMA 平滑 → EWMA(α=0.2, adjust=False)
+    df["mom_smooth"] = (
+        df.groupby("code")["raw_mom"]
+        .transform(lambda x: x.ewm(alpha=0.2, adjust=False).mean())
+    )
+
+    return df
+
+
+# ══════════════════════════════════════════════════════════════
+#  α_DIV: 量价背离因子
+# ══════════════════════════════════════════════════════════════
+#
+# Δ ln Vol = ln(Vol_t) - ln(Vol_{t-1})
+# Intraday ret = (close - open) / open
+# Rank both cross-sectionally per day
+# Then rolling 6-day corr of the two ranked series, per stock
+# Negative sign: 放量不涨 → 看空
+
+
+def factor_divergence(stocks):
+    """α_DIV: -Corr_6(Rank(Δ ln Vol), Rank((C-O)/O))"""
+    df = stocks[["code", "date"]].copy()
+
+    # 步骤①: Δ ln Volume
+    df["dlog_vol"] = stocks.groupby("code")["volume"].transform(
+        lambda x: np.log(x).diff()
+    )
+
+    # 步骤②: 日内涨幅 (close - open) / open
+    df["intraday_ret"] = (stocks["close"] - stocks["open"]) / stocks["open"]
+
+    # 步骤③: 截面 Rank（pct=True, 值域 [0,1]）
+    df["rank_dlog_vol"] = df.groupby("date")["dlog_vol"].rank(pct=True)
+    df["rank_intraday"] = df.groupby("date")["intraday_ret"].rank(pct=True)
+
+    # 步骤④: 6 日滚动相关系数
+    corr_series = pd.Series(np.nan, index=df.index, dtype=float)
+    for code, grp in df.groupby("code"):
+        c = grp["rank_dlog_vol"].rolling(6, min_periods=6).corr(grp["rank_intraday"])
+        corr_series.loc[grp.index] = c.values
+    df["rank_corr"] = corr_series.values
+
+    # 步骤⑤: 取负号
+    df["div"] = -df["rank_corr"]
+
+    return df
+
+
+# ══════════════════════════════════════════════════════════════
+#  α_CROWD: 拥挤度因子
+# ══════════════════════════════════════════════════════════════
+#
+# Std_10(High):  10 日最高价标准差
+# Corr_10(High, Vol):  高价与成交量的 10 日滚动相关
+# α = -Rank(Std) * Corr
+#
+# 经济含义: 高价波动大 + 价量正相关 → 资金拥挤 → 看空
+
+
+def factor_crowd(stocks):
+    """α_CROWD: -Rank(Std_10(High)) · Corr_10(High, Vol)"""
+    df = stocks[["code", "date"]].copy()
+
+    # 步骤①: Std_10(High)
+    df["std_high"] = stocks.groupby("code")["high"].transform(
+        lambda x: x.rolling(10, min_periods=5).std()
+    )
+
+    # 步骤②: 截面 Rank
+    df["rank_std"] = df.groupby("date")["std_high"].rank(pct=True)
+
+    # 步骤③: Corr_10(High, Volume)
+    tmp = stocks[["code", "high", "volume"]].copy()
+    corr_series = pd.Series(np.nan, index=df.index, dtype=float)
+    for code, grp in tmp.groupby("code"):
+        c = grp["high"].rolling(10, min_periods=5).corr(grp["volume"])
+        corr_series.loc[grp.index] = c.values
+    df["corr_hv"] = corr_series.values
+
+    # 步骤④: α = -Rank * Corr
+    df["crowd"] = -df["rank_std"] * df["corr_hv"]
+
+    return df
+
+
+# ══════════════════════════════════════════════════════════════
+#  主流程: 生成因子 + 回测
+# ══════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    print("\n" + "=" * 60)
+    print("步骤 1/2: 生成因子")
+    print("=" * 60)
+
+    # 计算因子
+    mom_df = factor_mom_smooth(stocks)
+    save_factor("mom_smooth", mom_df["mom_smooth"])
+
+    div_df = factor_divergence(stocks)
+    save_factor("div", div_df["div"])
+
+    crowd_df = factor_crowd(stocks)
+    save_factor("crowd", crowd_df["crowd"])
+
+    # ── 回测 ──
+    print("\n" + "=" * 60)
+    print("步骤 2/2: 回测因子")
+    print("=" * 60)
+
+    FACTOR_REGISTRY = {
+        "mom_smooth": False,
+        "div": False,
+        "crowd": False,
+    }
+
+    results = []
+    for name, reverse in FACTOR_REGISTRY.items():
+        print(f"\n{'─' * 40}")
+        print(f"回测: {name}  (reverse={reverse})")
+        evaluator = Alpha_eval(factor=name, reverse=reverse, universe=None)
+        evaluator.test()
+        ic_stats = pd.read_csv(EVAL / "all" / name / "ic_stats.csv", index_col=0)
+
+        row = {
+            "factor": name,
+            "reverse": reverse,
+        }
+        for horizon in ["ret_1", "ret_5", "ret_20", "ret_60"]:
+            tag = horizon.split("_")[1]
+            mean_val = ic_stats.loc["mean", horizon]
+            std_val = ic_stats.loc["std", horizon]
+            row[f"ic_mean_{tag}"] = mean_val
+            row[f"ic_std_{tag}"] = std_val
+            row[f"ic_ir_{tag}"] = mean_val / std_val if std_val != 0 else 0
+
+        row["score"] = (
+            row["ic_ir_1"] + row["ic_ir_5"] + row["ic_ir_20"] + row["ic_ir_60"]
+        ) / 4
+        results.append(row)
+
+        print(f"  {'Horizon':<12} {'IC Mean':>8}  {'IC Std':>8}  {'IC_IR':>8}")
+        for h, tag in [(1, "1"), (5, "5"), (20, "20"), (60, "60")]:
+            print(
+                f"  ret_{tag:<10}"
+                f" {row[f'ic_mean_{tag}']:>8.4f}"
+                f"  {row[f'ic_std_{tag}']:>8.4f}"
+                f"  {row[f'ic_ir_{tag}']:>8.4f}"
+            )
+        print(f"  {'Composite Score':>12} {row['score']:>26.4f}")
+
+    # ── 排名 ──
+    print("\n" + "=" * 60)
+    print("因子排名（按 Composite IC_IR Score）")
+    print("=" * 60)
+
+    rankings = pd.DataFrame(results).sort_values("score", ascending=False)
+    rankings = rankings.reset_index(drop=True)
+    rankings.index = rankings.index + 1
+    rankings.index.name = "Rank"
+
+    COLS = ["factor", "reverse", "ic_ir_1", "ic_ir_5", "ic_ir_20", "ic_ir_60", "score"]
+    pd.set_option("display.float_format", lambda x: f"{x:.4f}")
+    print(rankings[COLS].to_string())
+
+    print(f"\n回测结果保存在: {EVAL / 'all'}/")
+    print("  每个因子目录包含: ic_df.csv, ic_stats.csv, ic_plot.png, ret_*_group_return.png")
+    print("\n完成！")
