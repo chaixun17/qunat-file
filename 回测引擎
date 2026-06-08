@@ -1,0 +1,251 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+因子回测引擎。
+
+数据契约:
+  - factor/: 存放因子 .npy 文件，与 label.csv 等长
+  - stock/label.csv: 列 = code, date, ret_1, ret_5, ret_20, ret_60
+  - stock/zz500_code.pkl: 中证500成分股列表（joblib dump）
+
+回测输出 (eval/<universe>/<factor_name>/):
+  - ic_df.csv      逐日 IC 序列
+  - ic_stats.csv    IC 统计摘要（均值、标准差、IC_IR 等）
+  - ic_plot.png     累计 IC 曲线 → 看因子预测能力的稳定性
+  - ret_N_group_return.png  分组超额收益 → 看多空区分度和单调性
+"""
+
+import argparse
+from pathlib import Path
+
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from loguru import logger
+
+BASE = Path(__file__).resolve().parent.parent
+
+stock_path = BASE / "stock"
+factor_path = BASE / "factor"
+output_path = BASE / "eval"
+
+def save_figure(save_path, fig, filename):
+    save_path.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path / filename)
+
+
+def save_df(save_path, data, filename, index=False):
+    save_path.mkdir(parents=True, exist_ok=True)
+    data.to_csv(save_path / filename, index=index)
+
+
+class Alpha_eval:
+    """
+    单因子回测评估器。
+
+    用法:
+        analyzer = Alpha_eval(factor="mom_5", reverse=False, universe=None)
+        analyzer.test()  # 同时跑 IC 分析 + 分组收益
+    """
+
+    def __init__(self, factor, reverse=False, universe=None):
+        self.factor_name = factor
+        self.factor = np.load(factor_path / f"{factor}.npy")
+        self.label_df = pd.read_csv(stock_path / "label.csv")
+        self.output_path = output_path
+        self.label_cols = self.label_df.columns.difference(["code", "date"]).tolist()
+        assert len(self.factor) == len(
+            self.label_df
+        ), "Length of factor and label are not equal"
+        self.label_df["factor"] = self.factor
+
+        # ── 股票池过滤 ──
+        if universe == "zz500":
+            stock_list = joblib.load(stock_path / f"{universe}_code.pkl")
+            self.output_path = self.output_path / "zz500"
+        elif universe is None:
+            stock_list = self.label_df["code"].unique().tolist()
+            self.output_path = self.output_path / "all"
+        else:
+            raise ValueError("Universe not supported")
+
+        self.label_df = self.label_df[self.label_df["code"].isin(stock_list)]
+
+        # 去掉因子或标签为空的截面
+        self.label_df = self.label_df.dropna(
+            subset=["factor", "ret_1", "ret_5", "ret_20", "ret_60"]
+        )
+
+        assert self.label_df.isnull().sum().sum() == 0, "Data contains NaN values"
+
+        # 方向反转：因子值越高越看空时，设 reverse=True 统一为「因子值高 → 收益高」
+        if reverse:
+            self.label_df["factor"] = -self.label_df["factor"]
+
+    # ── IC 分析 ───────────────────────────────────────────
+    # IC (Information Coefficient)：因子值与未来收益的截面秩相关系数。
+    #   - Rank IC 均值 / std：衡量因子选股能力的强度和稳定性
+    #   - 累计 IC 曲线向上倾斜且平滑 → 因子有效且稳定
+    #   - 累计 IC 曲线波动剧烈 → 因子不稳定，可能有过拟合风险
+
+    def calculate_ic(self):
+        tmp = self.label_df.copy()
+        ic_df = (
+            tmp.groupby("date")[["factor"] + self.label_cols]
+            .apply(lambda x: x.corr(method="spearman")["factor"])
+            .drop(columns="factor")
+        )
+        ic_df = ic_df.reset_index()
+
+        save_df(self.output_path / f"{self.factor_name}", ic_df, "ic_df.csv")
+        logger.info(
+            f"Writing ic_df to {self.output_path / f'{self.factor_name}/ic_df.csv'}"
+        )
+
+        # ic_stats 中重点关注: mean (IC均值), std (IC波动), mean/std (IC_IR)
+        save_df(
+            self.output_path / f"{self.factor_name}",
+            ic_df.describe().round(4),
+            "ic_stats.csv",
+            index=True,
+        )
+        logger.info(
+            f"Writing ic_stats to {self.output_path / f'{self.factor_name}/ic_stats.csv'}"
+        )
+
+        plt.figure(figsize=(12, 6))
+        ic_df.set_index("date").cumsum().plot(ax=plt.gca())
+        plt.title("Cumulative Sum of IC Over Time")
+        plt.xlabel("Date")
+        plt.ylabel("Cumulative IC")
+        plt.grid(True)
+        plt.legend(title="Returns", loc="upper left")
+        plt.tight_layout()
+        save_figure(
+            self.output_path / f"{self.factor_name}", plt, "ic_plot.png"
+        )
+        plt.close()
+
+        logger.info(
+            f"Writing ic_plot to {self.output_path / f'{self.factor_name}/ic_plot.png'}"
+        )
+
+        # =====================================================
+        # 控制台输出 IC 汇总
+        # =====================================================
+
+        ic_stats = ic_df.describe()
+
+        print("\n" + "─" * 50)
+        print(f"回测: {self.factor_name}")
+
+        print(
+            f"{'Horizon':12s}"
+            f"{'IC Mean':>10s}"
+            f"{'IC Std':>10s}"
+            f"{'IC_IR':>10s}"
+        )
+
+        score = []
+
+        for col in self.label_cols:
+            ic_mean = ic_stats.loc["mean", col]
+            ic_std = ic_stats.loc["std", col]
+
+            ic_ir = (
+                ic_mean / ic_std
+                if ic_std > 0
+                else np.nan
+            )
+
+            score.append(ic_ir)
+
+            print(
+                f"{col:12s}"
+                f"{ic_mean:10.4f}"
+                f"{ic_std:10.4f}"
+                f"{ic_ir:10.4f}"
+            )
+
+        print(
+            f"{'Composite Score':>34s}"
+            f"{np.nanmean(score):10.4f}"
+        )
+
+        return
+
+
+    # ── 分组收益 ───────────────────────────────────────────
+    # 按因子值从高到低将股票分为 N 组，计算每组相对均值的超额收益。
+    #   - 分组超额收益曲线从高组到低组依次递减 → 因子区分度好
+    #   - 最高组与最低组之间价差大 → 多空收益空间大
+    #   - 组间曲线交叉或混乱 → 区分度差
+
+    def group_return(self, N: int = 10):
+        tmp = self.label_df.copy()
+        tmp = tmp.sort_values(by="factor", ascending=False)
+
+        for col in self.label_cols:
+            t_df = pd.DataFrame(
+                {
+                    "Group%d" % (i + 1): tmp.groupby("date")[col].apply(
+                        lambda x: x[len(x) // N * i : len(x) // N * (i + 1)].mean()
+                    )
+                    for i in range(N)
+                }
+            )
+
+            t_df = t_df.dropna(how="all")
+            # 减去截面均值，得到每组超额收益
+            avg_ret = t_df.mean(axis=1)
+            avg_ret.name = "average_ret"
+            t_df = (
+                pd.merge(t_df, avg_ret, left_index=True, right_index=True)
+                .apply(lambda x: x - x["average_ret"], axis=1)
+                .drop(columns="average_ret")
+            )
+
+            plt.figure(figsize=(12, 6))
+            t_df.cumsum().plot(ax=plt.gca())
+            plt.title(f"Cumulative Group Excess Returns for {col}")
+            plt.xlabel("Date")
+            plt.ylabel("Cumulative Excess Return")
+            plt.legend(title="Groups", loc="lower left")
+            plt.grid(True)
+            save_figure(
+                self.output_path / f"{self.factor_name}",
+                plt,
+                f"{col}_group_return.png",
+            )
+            plt.close()
+        return
+
+    def test(self):
+        self.calculate_ic()
+        self.group_return()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Run Analyzer with a specified factor name."
+    )
+    parser.add_argument(
+        "--factor", type=str, required=True, help="因子名称，对应 factor/<name>.npy"
+    )
+    parser.add_argument(
+        "--reverse", action="store_true", help="反转因子方向（因子值越高越看空时使用）"
+    )
+    parser.add_argument(
+        "--universe",
+        type=str,
+        default=None,
+        help="股票池: 不指定=全市场, zz500=中证500",
+    )
+    args = parser.parse_args()
+
+    # 回测入口
+    analyzer = Alpha_eval(
+        factor=args.factor, reverse=args.reverse, universe=args.universe
+    )
+    analyzer.test()
